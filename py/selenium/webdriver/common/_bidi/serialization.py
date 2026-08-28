@@ -248,8 +248,12 @@ class Record:
             if isinstance(item, enum_cls):
                 continue
             try:
-                enum_cls(item)
+                member = enum_cls(item)
             except ValueError:
+                member = None
+            # bool is a subclass of int, so True resolves to an int-valued member and would
+            # then serialize as JSON true rather than the number the schema declares.
+            if member is None or (type(item) is bool and type(member.value) is not bool):
                 raise BiDiSerializationError(
                     f"{type(self).__name__}.{name}: {item!r} is not a valid {enum_cls.__name__}"
                 ) from None

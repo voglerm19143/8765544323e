@@ -17,9 +17,11 @@
 // under the License.
 // </copyright>
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using OpenQA.Selenium.Internal;
 using OpenQA.Selenium.Internal.Logging;
 
 namespace OpenQA.Selenium;
@@ -30,6 +32,15 @@ namespace OpenQA.Selenium;
 public abstract class DriverService : IDisposable, IAsyncDisposable
 {
     private static readonly ILogger _logger = Log.GetLogger<DriverService>();
+
+    // Driver services that are still running. Used to terminate leftover driver
+    // processes when the application exits without disposing them.
+    private static readonly ConcurrentDictionary<DriverService, byte> ActiveServices = new();
+
+    private static readonly object LifetimeManagementLock = new();
+    private static KillOnCloseJobObject? DriverProcessJob;
+    private static bool ProcessExitHandlerRegistered;
+
     private bool isDisposed;
     private Process? driverServiceProcess;
 
@@ -199,6 +210,15 @@ public abstract class DriverService : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
+    /// Finalizes this instance, terminating the driver process as a best effort
+    /// when the user forgot to dispose of this <see cref="DriverService"/>.
+    /// </summary>
+    ~DriverService()
+    {
+        this.Dispose(false);
+    }
+
+    /// <summary>
     /// Asynchronously releases all resources associated with this <see cref="DriverService"/>.
     /// </summary>
     /// <returns>A task that represents the asynchronous dispose operation.</returns>
@@ -269,6 +289,8 @@ public abstract class DriverService : IDisposable, IAsyncDisposable
 
         this.driverServiceProcess.Start();
 
+        TrackProcessLifetime(this, this.driverServiceProcess);
+
         // Important: Start the process and immediately begin reading the output and error streams to avoid IO deadlocks.
         this.driverServiceProcess.BeginOutputReadLine();
         this.driverServiceProcess.BeginErrorReadLine();
@@ -302,6 +324,19 @@ public abstract class DriverService : IDisposable, IAsyncDisposable
                 }
 
                 this.StopAsync().GetAwaiter().GetResult();
+            }
+            else
+            {
+                // Executed on the finalizer thread, where asynchronous shutdown cannot
+                // be awaited: terminate the driver process synchronously as a best
+                // effort for users who forgot to dispose of this instance.
+                if (this.driverServiceProcess is not null)
+                {
+                    this.TryKillProcess(this.driverServiceProcess);
+                    this.driverServiceProcess.Dispose();
+                    this.driverServiceProcess = null;
+                    ActiveServices.TryRemove(this, out _);
+                }
             }
 
             this.isDisposed = true;
@@ -373,10 +408,61 @@ public abstract class DriverService : IDisposable, IAsyncDisposable
         }
     }
 
+    private static void TrackProcessLifetime(DriverService service, Process process)
+    {
+        ActiveServices.TryAdd(service, 0);
+
+        lock (LifetimeManagementLock)
+        {
+            if (!ProcessExitHandlerRegistered)
+            {
+                AppDomain.CurrentDomain.ProcessExit += static (_, _) =>
+                {
+                    foreach (DriverService activeService in ActiveServices.Keys)
+                    {
+                        activeService.KillDriverProcessAtExit();
+                    }
+                };
+                ProcessExitHandlerRegistered = true;
+            }
+
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                // A job object terminated on close makes the operating system kill
+                // the driver (and browser) processes even when this process is killed
+                // abruptly, e.g. stopping a debugging session in an IDE, when no exit
+                // event is raised and no cleanup code can run. Failure to set this up
+                // must not prevent the driver from starting: the lifetime tracking via
+                // the exit event above remains in place either way.
+                try
+                {
+                    DriverProcessJob ??= new KillOnCloseJobObject();
+                    DriverProcessJob.AddProcess(process);
+                }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    if (_logger.IsEnabled(LogEventLevel.Debug))
+                    {
+                        _logger.Debug($"Unable to track the driver process in a job object: {ex.Message}");
+                    }
+                }
+            }
+        }
+    }
+
+    private void KillDriverProcessAtExit()
+    {
+        if (this.driverServiceProcess is not null)
+        {
+            this.TryKillProcess(this.driverServiceProcess);
+        }
+    }
+
     private async ValueTask StopAsync()
     {
         if (!this.IsRunning)
         {
+            ActiveServices.TryRemove(this, out _);
             return;
         }
 
@@ -407,6 +493,7 @@ public abstract class DriverService : IDisposable, IAsyncDisposable
         }
         finally
         {
+            ActiveServices.TryRemove(this, out _);
             process.Dispose();
             this.driverServiceProcess = null;
         }
